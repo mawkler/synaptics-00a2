@@ -809,7 +809,7 @@ fn run_calibrate(
     let calibrated = device::calibrate_in_memory(
         &mut session,
         &sensor,
-        factory,
+        &factory,
         clean_slate.as_deref(),
         &mut log,
     )?;
@@ -1123,7 +1123,7 @@ fn run_chip_identify(
         ref match_uids,
         alternate,
     } = *plan;
-    let mut scanner = device::Scanner::open(sensor, keys, &mut log(steps))?;
+    let mut scanner = device::Scanner::open(sensor, keys, None, &mut log(steps))?;
     let mut match_users = match_users.clone();
     if !match_uids.is_empty() {
         match_users = match_uids
@@ -1290,7 +1290,7 @@ fn run_capture(
     finger_timeout: Duration,
     cancelled: &AtomicBool,
 ) -> Result<()> {
-    let mut scanner = device::Scanner::open(sensor, keys, &mut log(steps))?;
+    let mut scanner = device::Scanner::open(sensor, keys, None, &mut log(steps))?;
     ensure!(
         !cancelled.load(Ordering::Relaxed),
         "cancelled before the scan started"
