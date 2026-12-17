@@ -26,6 +26,14 @@ const REGISTER_8000203C: u32 = 0x8000_203c;
 pub const CLEAN_SLATE_MAGIC: u16 = 0x5002;
 pub const CLEAN_SLATE_HEADER: usize = 0x44;
 
+/// The Windows driver's check of a fresh calibration for sensor type 0x199:
+/// these lines of the calibration data against the factory reference lines
+/// (factory bits 0x0e00, subtag 12, without its first 4 bytes), with the
+/// highest score it accepts
+const WINDOWS_CHECK_LINES: [usize; 5] = [88, 70, 52, 34, 16];
+pub const WINDOWS_REFERENCE_LEN: usize = WINDOWS_CHECK_LINES.len() * LINE_WIDTH;
+pub const MAX_WINDOWS_SCORE: u32 = 100;
+
 /// Finger-detect (0x26 enroll, 0x4e identify) and image-reconstruction (0x2e)
 /// chunks python-validity hardcodes for finger scans. The DLL builds them at
 /// runtime, so they are not in it verbatim.
@@ -283,6 +291,23 @@ impl Calibration {
     }
 }
 
+/// Windows' score for calibration `data` against the factory `reference`
+/// lines: the squared differences of their signed values, summed and
+/// divided by 4096
+pub fn windows_score(data: &[u8], reference: &[u8]) -> u32 {
+    WINDOWS_CHECK_LINES
+        .iter()
+        .zip(reference.as_chunks::<LINE_WIDTH>().0)
+        .flat_map(|(&line, reference)| {
+            reference
+                .iter()
+                .zip(&data[line * BYTES_PER_LINE + 8..][..LINE_WIDTH])
+        })
+        .map(|(&r, &c)| (r as i8 as i32 - c as i8 as i32).unsigned_abs().pow(2))
+        .sum::<u32>()
+        / 4096
+}
+
 /// The length and hash of a partition 6 clean slate, if the header holds one
 pub fn clean_slate_header(header: &[u8]) -> Option<(usize, &[u8])> {
     let magic = u16::from_le_bytes([*header.first()?, *header.get(1)?]);
@@ -381,6 +406,47 @@ mod tests {
             );
         }
         assert!(calibration.average(&[0; 100]).is_err());
+    }
+
+    /// Calibration data whose checked lines (88, 70, 52, 34, 16) hold
+    /// `checked[k]` in all 112 values; every other byte, headers included, is 0x55
+    fn calibration_data(checked: [u8; 5]) -> Vec<u8> {
+        let mut data = vec![0x55; 112 * 120];
+        for (line, value) in [88, 70, 52, 34, 16].into_iter().zip(checked) {
+            data[line * 120 + 8..(line + 1) * 120].fill(value);
+        }
+        data
+    }
+
+    /// Five reference lines of 112 values, line k holding `lines[k]`
+    fn reference(lines: [u8; 5]) -> Vec<u8> {
+        lines.iter().flat_map(|&value| [value; 112]).collect()
+    }
+
+    #[test]
+    fn windows_score_compares_the_checked_lines_with_the_reference() {
+        let values = [8, 16, 24, 32, 40];
+        assert_eq!(
+            windows_score(&calibration_data(values), &reference(values)),
+            0
+        );
+        // Line 16 is 64 off in all 112 values: 112 * 64² / 4096
+        let off = calibration_data([8, 16, 24, 32, 104]);
+        assert_eq!(windows_score(&off, &reference(values)), 112);
+    }
+
+    #[test]
+    fn windows_score_uses_signed_values_and_rounds_down() {
+        // 127 against -128 in all 560 values: 560 * 255² / 4096 = 8890.1
+        assert_eq!(
+            windows_score(&calibration_data([0x7f; 5]), &reference([0x80; 5])),
+            8890
+        );
+        // 2 apart: 560 * 4 / 4096 = 0.55
+        assert_eq!(
+            windows_score(&calibration_data([2; 5]), &reference([0; 5])),
+            0
+        );
     }
 
     #[test]

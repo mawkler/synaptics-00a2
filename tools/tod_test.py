@@ -20,8 +20,8 @@
                                            come back (suspend/resume), then
                                            open the new device and verify once
 
-Opening calibrates for about a second: keep the sensor clear. A rejected
-placement is retried. Prints finger-status changes, progress and decisions,
+Opening without a valid stored calibration (--calibration-file) calibrates
+for about a second: keep the sensor clear. A rejected placement is retried. Prints finger-status changes, progress and decisions,
 never image data; serialized prints (which only name a stored finger) are
 written mode 0600.
 """
@@ -44,6 +44,7 @@ def main():
     parser.add_argument('--output', help='also write the JSON report here (0600)')
     parser.add_argument('--trace', help="have the driver append each scan's raw events here (SYNA_00A2_TRACE)")
     parser.add_argument('--refresh', action='store_true', help='refresh templates after a miss, a database write (SYNA_00A2_REFRESH)')
+    parser.add_argument('--calibration-file', help="the stored calibration to use and update (SYNA_00A2_CALIBRATION_FILE); the default, in fprintd's state directory, needs root")
     sub = parser.add_subparsers(dest='command', required=True)
     p = sub.add_parser('enroll')
     p.add_argument('--out', required=True)
@@ -68,6 +69,8 @@ def main():
         os.environ['SYNA_00A2_TRACE'] = os.path.abspath(args.trace)
     if args.refresh:
         os.environ['SYNA_00A2_REFRESH'] = '1'
+    if args.calibration_file:
+        os.environ['SYNA_00A2_CALIBRATION_FILE'] = os.path.abspath(args.calibration_file)
 
     import gi
     gi.require_version('FPrint', '2.0')

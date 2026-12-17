@@ -97,7 +97,7 @@ All of these run in the existing GTask workers on the open session.
 
 | vfunc | What it does | DB writes |
 |---|---|---|
-| open / close | As now: session, calibration (no change) | none |
+| open / close | Session, then the stored calibration or a fresh one (see "Calibration") | none |
 | enroll | Enroll-mode touches (stages), `moh::template` with the subtype, then: check free space (else `DATA_FULL`); find the Linux user (`0x4a` by identity), or **create it**; **delete** an old finger with the same subtype under that user (the stale copy of this finger); **store the finger** | user record (first enrollment only), finger record (and the stale one) |
 | verify | Identify-mode touch (held-finger skip, stall restart), chip match restricted to the print's user record, `0x60` result. Match only if recognised **and** the result's user record and subtype are the print's. A rejected scan is a retry. | none |
 | identify | Same scan and match, restricted to the gallery's user record when there is only one (the chip matches a scan once, so a mixed gallery is matched against every user and filtered). Report the gallery print with that user record and subtype; anything else, or not recognised, reports no match. | none |
@@ -136,6 +136,40 @@ Each write follows a fixed sequence:
 Verify, identify and list never write, except the opt-in refresh
 (`SYNA_00A2_REFRESH`, see below). The partition currently has 452 KB
 free, room for about 19 templates.
+
+## Calibration
+
+Every scan command carries a calibration: per-line corrections built from
+three calibration scans, as in python-validity's `Sensor`. A finger on the
+sensor during those scans spoils the calibration, and the session's touches
+are then rejected or don't match.
+
+Like the Windows driver with its `CalibrationData` blob, the TOD driver
+reuses a calibration that works:
+
+- Opening a session reads `/var/lib/fprint/syna-00a2/calibration.bin`, in
+  fprintd's state directory (`SYNA_00A2_CALIBRATION_FILE` names another
+  file). If the file is valid for this sensor, the session uses it and runs
+  no calibration scans.
+- Otherwise the session calibrates. An attempt is rejected, and retried up
+  to three attempts in all, when its blank scan differs from the partition 6
+  clean slate by more than 6 grey levels, or when the Windows driver's check
+  scores it above 100. That score is the sum of squared differences between
+  calibration lines 88, 70, 52, 34 and 16 and the sensor's factory reference
+  lines (factory bits `0x0e00`, subtag 12), divided by 4096.
+- The first match of a session stores its fresh calibration in the file.
+  The Windows driver stores right after calibrating instead, but a resting
+  finger can pass both checks (on an E580 it scored 28 to 34), and only a
+  match shows that the calibration works.
+- A session that uses the stored calibration never rewrites it. The file
+  holds a hash of the sensor's factory calibration values, so a different
+  sensor calibrates afresh. Deleting the file has the next session calibrate
+  afresh.
+- The journal says which calibration each session uses:
+  `calibration_stored`, or `calibration_fresh` with the values of both
+  checks.
+
+`src/stored.rs` describes the file format. The CLI always calibrates afresh.
 
 ## Open questions, each a separate experiment
 

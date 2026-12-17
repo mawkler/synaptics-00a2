@@ -7,8 +7,9 @@
 use std::{
     ffi::{c_char, c_int, c_void, CString},
     fs,
-    io::Write,
+    io::{self, Write},
     panic::{catch_unwind, AssertUnwindSafe},
+    path::PathBuf,
     ptr, slice,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -25,7 +26,7 @@ use syna_00a2::{
     device::{self, ScanOutcome, Scanner},
     moh,
     pairing::HostKeys,
-    usb,
+    stored, usb,
 };
 
 pub const SYNA_IMAGE: c_int = 0;
@@ -154,7 +155,17 @@ fn host_keys() -> Result<HostKeys> {
     ))
 }
 
-/// Opens the reader at `bus`/`address`, handshakes and calibrates. Blocks.
+/// The stored calibration, in fprintd's state directory, the one place its
+/// sandbox lets it write. For tests as a normal user,
+/// SYNA_00A2_CALIBRATION_FILE names another file.
+fn calibration_file() -> PathBuf {
+    std::env::var_os("SYNA_00A2_CALIBRATION_FILE")
+        .unwrap_or("/var/lib/fprint/syna-00a2/calibration.bin".into())
+        .into()
+}
+
+/// Opens the reader at `bus`/`address`, handshakes, and uses the stored
+/// calibration or calibrates. Blocks.
 /// # Safety
 /// `error` must be NULL or point to a writable `char *`.
 #[no_mangle]
@@ -166,13 +177,36 @@ pub unsafe extern "C" fn syna_open(
     guard(error, ptr::null_mut(), || {
         let keys = host_keys()?;
         let sensor = usb::Sensor::open_at(bus, address)?;
-        // One journal line per calibration, to explain failures in real use
-        let scanner = Scanner::open(sensor, &keys, &mut |name, value| {
-            if name.starts_with("calibration") {
-                let diff = &value["blank_vs_partition6_mean_abs_diff"];
-                eprintln!("syna_00a2: {name}: blank vs clean slate {diff}");
+        let path = calibration_file();
+        let stored_calibration = match fs::read(&path) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                eprintln!(
+                    "syna_00a2: stored_calibration_unreadable: {}: {e}",
+                    path.display()
+                );
+                None
             }
-        })?;
+        };
+        // One journal line per session start saying which calibration it
+        // uses, and one per rejected calibration, to explain failures in real use
+        let scanner = Scanner::open(
+            sensor,
+            &keys,
+            stored_calibration.as_deref(),
+            &mut |name, value| match name {
+                "calibration_stored" => eprintln!("syna_00a2: {name}"),
+                "calibration_fresh" | "calibration_retry" => eprintln!(
+                    "syna_00a2: {name}: blank vs clean slate {}, Windows score {}",
+                    value["blank_vs_partition6_mean_abs_diff"], value["windows_score"]
+                ),
+                "stored_calibration_invalid" | "windows_check_skipped" => {
+                    eprintln!("syna_00a2: {name}: {}", value.as_str().unwrap_or_default())
+                }
+                _ => {}
+            },
+        )?;
         Ok(Box::into_raw(Box::new(SynaHandle { scanner })))
     })
 }
@@ -381,6 +415,20 @@ pub unsafe extern "C" fn syna_chip_identify(
             return Ok(SYNA_NO_MATCH);
         };
         note(serde_json::json!({ "match": format!("{matched:#x}") }));
+        // A match shows a fresh calibration wasn't spoiled by a finger: keep
+        // it for later sessions. Any enrolled finger the chip recognises shows
+        // that, whether or not the C side then finds it in fprintd's gallery.
+        // Never fails the match.
+        if let Some(file) = scanner.fresh_calibration.take() {
+            let path = calibration_file();
+            match stored::write(&path, &file) {
+                Ok(()) => eprintln!("syna_00a2: calibration stored in {}", path.display()),
+                Err(e) => eprintln!(
+                    "syna_00a2: storing the calibration in {} failed: {e:#}",
+                    path.display()
+                ),
+            }
+        }
         let after_miss = LAST_MISS
             .lock()
             .unwrap()

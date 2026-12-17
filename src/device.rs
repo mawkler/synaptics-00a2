@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! Getting the sensor ready for scans, shared by the CLI and the TOD driver:
 //! the plain open sequence, the TLS session with the stored pairing, the
-//! factory calibration values, and an in-memory calibration checked against
-//! the clean slate in flash partition 6. Everything here blocks.
+//! factory calibration values, and either a stored calibration or an
+//! in-memory one checked against the clean slate in flash partition 6 and
+//! the Windows driver's rule. Everything here blocks.
 
 use std::{fs, thread::sleep, time::Duration};
 
@@ -14,7 +15,7 @@ use crate::{
     blobs, calibrate,
     capture::{Capture, Event, Scan, Stalled},
     pairing::{self, HostKeys},
-    proto, tables, tls, usb,
+    proto, stored, tables, tls, usb,
 };
 
 /// Receives named steps for reports
@@ -106,13 +107,22 @@ pub fn read_flash_tls(
     Ok(proto::read_flash_data(&payload)?.to_vec())
 }
 
+pub struct Factory {
+    /// The factory calibration values: factory bits 0x0e00, subtag 3,
+    /// without its first 4 bytes
+    pub values: Vec<u8>,
+    /// The reference lines for the Windows driver's check of a calibration:
+    /// subtag 12 without its first 4 bytes, if the sensor has all of it
+    pub reference: Option<Vec<u8>>,
+}
+
 /// Checks the sensor is the type the capture tables are for, then reads its
-/// factory calibration values (factory bits 0x0e00, subtag 3, minus 4 bytes)
+/// factory calibration values and reference lines
 pub fn factory_values(
     session: &mut tls::Session,
     sensor: &usb::Sensor,
     log: Log,
-) -> Result<Vec<u8>> {
+) -> Result<Factory> {
     let id = proto::SensorId::parse(&session.cmd_ok(sensor, &[0x75])?)?;
     ensure!(
         (id.major, id.minor) == (0x0190, 0x0061),
@@ -122,16 +132,24 @@ pub fn factory_values(
     );
     let bits =
         proto::parse_factory_bits(&session.cmd_ok(sensor, &proto::factory_bits_request(0x0e00))?)?;
-    let factory = bits
+    let values = bits
         .get(&3)
         .and_then(|value| value.get(4..))
         .context("no factory calibration values (factory bits subtag 3)")?
         .to_vec();
+    let reference = bits
+        .get(&12)
+        .and_then(|value| value.get(4..4 + calibrate::WINDOWS_REFERENCE_LEN))
+        .map(<[u8]>::to_vec);
     log(
         "factory_bits",
-        json!({ "subtags": bits.keys().collect::<Vec<_>>(), "calibration_values": factory.len() }),
+        json!({
+            "subtags": bits.keys().collect::<Vec<_>>(),
+            "calibration_values": values.len(),
+            "reference_lines": reference.is_some(),
+        }),
     );
-    Ok(factory)
+    Ok(Factory { values, reference })
 }
 
 /// A frame's pixels: each line without its 8-byte header
@@ -206,19 +224,22 @@ pub struct Calibrated {
     /// Mean absolute pixel difference between our blank scan and the clean
     /// slate's frame, if partition 6 has one
     pub blank_vs_flash: Option<f64>,
+    /// The Windows driver's score, if the sensor has the reference lines
+    pub windows_score: Option<u32>,
 }
 
 /// Runs python-validity's calibration scans plus one blank scan, keeping the
-/// result in memory. Every capture session calibrates first: scans need it
-/// after a power cycle, and it only takes about a second.
+/// result in memory. A capture session without a stored calibration
+/// calibrates first: scans need one after a power cycle, and it only takes
+/// about a second.
 pub fn calibrate_in_memory(
     session: &mut tls::Session,
     sensor: &usb::Sensor,
-    factory: Vec<u8>,
+    factory: &Factory,
     clean_slate: Option<&[u8]>,
     log: Log,
 ) -> Result<Calibrated> {
-    let mut calibration = calibrate::Calibration::new(factory)?;
+    let mut calibration = calibrate::Calibration::new(factory.values.clone())?;
     let mut raw_scans = Vec::new();
     let mut blank = Vec::new();
     // python-validity's calibration iterations, then one more scan for the blank frame
@@ -239,6 +260,10 @@ pub fn calibrate_in_memory(
         let frame = record.get(2..2 + len)?;
         Some(mean_abs_diff(&pixels(&blank), &pixels(frame)))
     });
+    let windows_score = factory
+        .reference
+        .as_deref()
+        .map(|reference| calibrate::windows_score(&calibration.data, reference));
     log(
         "calibration",
         json!({
@@ -246,6 +271,7 @@ pub fn calibrate_in_memory(
             "expected_scan_bytes": calibration.frame_size() * 3 + tables::BYTES_PER_LINE,
             "blank_pixels": pixel_stats(&pixels(&blank)),
             "blank_vs_partition6_mean_abs_diff": blank_vs_flash,
+            "windows_score": windows_score,
         }),
     );
     Ok(Calibrated {
@@ -253,6 +279,7 @@ pub fn calibrate_in_memory(
         blank,
         raw_scans,
         blank_vs_flash,
+        windows_score,
     })
 }
 
@@ -265,6 +292,9 @@ pub struct Scanner {
     /// An identify scan finishes without waiting for the lift, so its finger
     /// may still be down when the next scan starts
     finger_may_be_down: bool,
+    /// A fresh calibration as a [`stored`] file, for the caller to store once
+    /// it has produced a match; `None` when the session uses a stored one
+    pub fresh_calibration: Option<Vec<u8>>,
 }
 
 /// What [`Scanner::scan`] did
@@ -282,45 +312,83 @@ pub struct ScanOutcome {
 }
 
 impl Scanner {
-    /// Opens the session and calibrates. If the blank scan shows a finger
-    /// (or anything else on the sensor), waits and recalibrates, up to
+    /// Opens the session with `stored_calibration`, the contents of a
+    /// [`stored`] file, if it is valid for this sensor. Otherwise calibrates;
+    /// if the blank scan shows a finger (or anything else on the sensor) or
+    /// the Windows driver's check fails, waits and recalibrates, up to
     /// `CALIBRATION_ATTEMPTS` times.
-    pub fn open(sensor: usb::Sensor, keys: &HostKeys, log: Log) -> Result<Self> {
+    pub fn open(
+        sensor: usb::Sensor,
+        keys: &HostKeys,
+        stored_calibration: Option<&[u8]>,
+        log: Log,
+    ) -> Result<Self> {
         let (mut session, _) = open_session(&sensor, keys, log)?;
         let factory = factory_values(&mut session, &sensor, log)?;
+        if let Some(file) = stored_calibration {
+            match stored::decode(file, &factory.values) {
+                Ok(data) => {
+                    log("calibration_stored", Value::Null);
+                    let mut calibration = calibrate::Calibration::new(factory.values)?;
+                    calibration.data = data;
+                    return Self::ready(sensor, session, &calibration, None);
+                }
+                Err(e) => log("stored_calibration_invalid", format!("{e:#}").into()),
+            }
+        }
+        if factory.reference.is_none() {
+            log(
+                "windows_check_skipped",
+                "no reference lines (factory bits 0x0e00, subtag 12)".into(),
+            );
+        }
         let clean_slate = read_clean_slate(&mut session, &sensor, log)?
             .context("partition 6 has no valid clean slate to check calibration against")?;
-        let mut diff = f64::NAN;
+        let (mut diff, mut score) = (f64::NAN, None);
         for attempt in 1..=CALIBRATION_ATTEMPTS {
-            let calibrated = calibrate_in_memory(
-                &mut session,
-                &sensor,
-                factory.clone(),
-                Some(&clean_slate),
-                log,
-            )?;
+            let calibrated =
+                calibrate_in_memory(&mut session, &sensor, &factory, Some(&clean_slate), log)?;
             diff = calibrated.blank_vs_flash.unwrap_or(f64::INFINITY);
-            if diff <= MAX_BLANK_DIFF {
-                let enroll = calibrated.calibration.command(calibrate::Mode::Enroll)?;
-                let identify = calibrated.calibration.command(calibrate::Mode::Identify)?;
-                return Ok(Self {
-                    sensor,
-                    session,
-                    enroll,
-                    identify,
-                    finger_may_be_down: false,
-                });
+            score = calibrated.windows_score;
+            let checks = json!({
+                "attempt": attempt,
+                "blank_vs_partition6_mean_abs_diff": diff,
+                "windows_score": score,
+            });
+            if diff <= MAX_BLANK_DIFF && score.is_none_or(|s| s <= calibrate::MAX_WINDOWS_SCORE) {
+                log("calibration_fresh", checks);
+                let file = stored::encode(&factory.values, &calibrated.calibration.data);
+                return Self::ready(sensor, session, &calibrated.calibration, Some(file));
             }
-            log(
-                "calibration_retry",
-                json!({ "attempt": attempt, "blank_vs_partition6_mean_abs_diff": diff }),
-            );
+            log("calibration_retry", checks);
             sleep(CALIBRATION_RETRY_WAIT);
         }
+        let windows = score.map_or("Windows' check skipped".into(), |score| {
+            format!(
+                "Windows' score {score} (limit {})",
+                calibrate::MAX_WINDOWS_SCORE
+            )
+        });
         anyhow::bail!(
-            "the blank scan differs from the stored clean slate by {diff:.1} grey levels (limit {MAX_BLANK_DIFF}): \
-             was a finger on the sensor during calibration? Lift it and try again"
+            "the blank scan differs from the stored clean slate by {diff:.1} grey levels (limit {MAX_BLANK_DIFF}), \
+             {windows}: was a finger on the sensor during calibration? Lift it and try again"
         )
+    }
+
+    fn ready(
+        sensor: usb::Sensor,
+        session: tls::Session,
+        calibration: &calibrate::Calibration,
+        fresh_calibration: Option<Vec<u8>>,
+    ) -> Result<Self> {
+        Ok(Self {
+            enroll: calibration.command(calibrate::Mode::Enroll)?,
+            identify: calibration.command(calibrate::Mode::Identify)?,
+            sensor,
+            session,
+            finger_may_be_down: false,
+            fresh_calibration,
+        })
     }
 
     /// One enroll-mode scan; see [`Scanner::scan`]

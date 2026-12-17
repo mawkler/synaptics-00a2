@@ -4,6 +4,7 @@ Experimental Linux driver for the Synaptics 06cb:00a2 fingerprint reader (tested
 
 - Fingerprint templates live on the sensor, which does the matching. The host keeps only (uid, finger), with no images.
 - It reuses the sensor's existing pairing. The keys derive from the laptop's DMI product name and serial.
+- Like the Windows driver, it reuses a calibration that has produced a match, so a finger resting on the sensor when fprintd opens it can't spoil the session. The calibration is in `/var/lib/fprint/syna-00a2/calibration.bin`; delete the file to calibrate afresh.
 - Optional, off by default: with `services.syna-00a2.refresh` (`SYNA_00A2_REFRESH=1` in fprintd's environment), a match right after a miss stores the matching touch as a fresh template (up to 8 per finger), so it keeps up with day-to-day changes. The risk: a false accept right after a miss becomes a template, and keeps matching that other finger until newer refreshes replace it.
 - It never erases records it didn't create (such as Windows Hello fingers) on its own. Only an explicit `syna-00a2 chip-compact` does that.
 

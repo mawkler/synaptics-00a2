@@ -12,6 +12,7 @@ pub mod pairing;
 pub mod pose;
 pub mod prog;
 pub mod proto;
+pub mod stored;
 pub mod tables;
 pub mod tls;
 pub mod usb;
